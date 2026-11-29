@@ -6,6 +6,8 @@ Passwork password manager plugin for DeepSeek Harness.
   native Host plugin plus the settings card. Package docs:
   [packages/dsh-passwork/README.md](packages/dsh-passwork/README.md).
 - `marketplace/` — the single catalog entry to submit to `awesome-dsh-plugin`.
+- `scripts/check-identity.mjs` — package/patch/client identity check used by CI.
+- `.github/workflows/ci.yml` — syntax, identity and package checks.
 - `dist/` — local release tarball output (not committed).
 
 The repository contains only the native Host plugin; the earlier MCP prototype is not

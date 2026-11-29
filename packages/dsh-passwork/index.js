@@ -10,13 +10,32 @@
  * with Passwork client-side encryption disabled (v1).
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 export const name = 'passwork'
 export const inject = ['tools', 'credentials', 'systemPrompt']
 
-const ACCESS_REF = 'PASSWORK_ACCESS_TOKEN'
-const REFRESH_REF = 'PASSWORK_REFRESH_TOKEN'
-const HOST_REF = 'PASSWORK_HOST'
-const VAULT_REF = 'PASSWORK_VAULT'
+const ACCESS_REF = 'DSH_PASSWORK_ACCESS_TOKEN'
+const REFRESH_REF = 'DSH_PASSWORK_REFRESH_TOKEN'
+const HOST_REF = 'DSH_PASSWORK_HOST'
+const VAULT_REF = 'DSH_PASSWORK_VAULT'
+
+/** Refs used by 1.0.0 before the namespacing migration. */
+const LEGACY_REFS = {
+  [ACCESS_REF]: 'PASSWORK_ACCESS_TOKEN',
+  [REFRESH_REF]: 'PASSWORK_REFRESH_TOKEN',
+  [HOST_REF]: 'PASSWORK_HOST',
+  [VAULT_REF]: 'PASSWORK_VAULT',
+}
+
+/** Credential sources that come from the ambient environment, not the store. */
+const ENV_SOURCES = new Set(['env', 'project-env', 'user-env'])
+
+/** Per-tool call cancellation context. */
+const callContext = new AsyncLocalStorage()
+
+/** Cooperative tool timeout; the DSH policy aborts it through exec.signal. */
+const TOOL_TIMEOUT_MS = 45_000
 
 const PROMPT = [
   'Passwork (self-hosted password manager) is available through the',
@@ -69,9 +88,30 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 /** Validate one opaque Passwork id used inside an API path. */
 function idValue(value, label) {
   if (typeof value !== 'string' || !ID_PATTERN.test(value)) {
-    throw new Error(`Аргумент "${label}" должен быть id из букв, цифр, "_" или "-" (1–64 символа).`)
+    throw new Error(`Argument "${label}" must be an id of letters, digits, "_" or "-" (1-64 characters).`)
   }
   return value
+}
+
+/** Validate an id returned by a create call without failing after the side effect. */
+function safeCreatedId(value, label) {
+  try {
+    return { id: serverId(value, label), warning: null }
+  } catch {
+    return {
+      id: null,
+      warning: `Passwork created the object but returned no valid ${label}; list it to find the id.`,
+    }
+  }
+}
+
+/** Validate an id returned by Passwork; its error names the server response. */
+function serverId(value, label) {
+  try {
+    return idValue(value, label)
+  } catch {
+    throw new Error(`Passwork returned an invalid ${label} id: ${JSON.stringify(value)}.`)
+  }
 }
 
 /** Validate tool arguments against the declared JSON Schema (defineTool equivalent). */
@@ -82,27 +122,28 @@ function validateArgs(schema, args) {
 }
 
 function validateValue(value, schema, path) {
-  const where = path ? `Аргумент "${path}"` : 'Аргументы'
+  const where = path ? `Argument "${path}"` : 'Arguments'
   if (!schema || typeof schema !== 'object') return
-  if (schema.type === 'string' && typeof value !== 'string') throw new Error(`${where}: ожидается строка.`)
-  if (schema.type === 'boolean' && typeof value !== 'boolean') throw new Error(`${where}: ожидается boolean.`)
-  if (schema.type === 'integer' && !Number.isInteger(value)) throw new Error(`${where}: ожидается целое число.`)
-  if (schema.type === 'number' && typeof value !== 'number') throw new Error(`${where}: ожидается число.`)
+  if (schema.type === 'string' && typeof value !== 'string') throw new Error(`${where}: expected a string.`)
+  if (schema.type === 'boolean' && typeof value !== 'boolean') throw new Error(`${where}: expected a boolean.`)
+  if (schema.type === 'integer' && !Number.isInteger(value)) throw new Error(`${where}: expected an integer.`)
+  if (schema.type === 'number' && typeof value !== 'number') throw new Error(`${where}: expected a number.`)
   if (schema.type === 'array') {
-    if (!Array.isArray(value)) throw new Error(`${where}: ожидается массив.`)
+    if (!Array.isArray(value)) throw new Error(`${where}: expected an array.`)
     if (schema.items) value.forEach((item, index) => validateValue(item, schema.items, path ? `${path}[${index}]` : `[${index}]`))
   }
   if (schema.type === 'object') {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error(`${where}: ожидается объект.`)
+      throw new Error(`${where}: expected an object.`)
     }
     for (const key of schema.required ?? []) {
-      if (value[key] === undefined) throw new Error(`Аргумент "${path ? `${path}.${key}` : key}" обязателен.`)
+      if (value[key] === undefined) throw new Error(`Argument "${path ? `${path}.${key}` : key}" is required.`)
     }
     for (const [key, child] of Object.entries(value)) {
-      const property = schema.properties?.[key]
+      const properties = schema.properties ?? {}
+      const property = Object.hasOwn(properties, key) ? properties[key] : undefined
       if (!property) {
-        if (schema.additionalProperties === false) throw new Error(`Неизвестный аргумент "${path ? `${path}.${key}` : key}".`)
+        if (schema.additionalProperties === false) throw new Error(`Unknown argument "${path ? `${path}.${key}` : key}".`)
         continue
       }
       validateValue(child, property, path ? `${path}.${key}` : key)
@@ -128,39 +169,69 @@ export function apply(ctx, config = {}) {
   /** @type {Map<string, boolean>} */
   const encryptionByHost = new Map()
 
+  /**
+   * Move refs written by 1.0.0 to the namespaced keys. Values resolved from the
+   * ambient environment are left alone so an env var is never promoted to a
+   * stored secret by accident.
+   */
+  async function migrateLegacyRefs() {
+    for (const [next, legacy] of Object.entries(LEGACY_REFS)) {
+      const current = await ctx.credentials.resolve(next)
+      const old = await ctx.credentials.resolve(legacy)
+      const oldIsStored = Boolean(old?.value) && !ENV_SOURCES.has(String(old.source))
+      const currentIsStored = Boolean(current?.value) && !ENV_SOURCES.has(String(current.source))
+      if (current?.value) {
+        if (currentIsStored && oldIsStored) await ctx.credentials.unset(legacy)
+        continue
+      }
+      if (!oldIsStored) continue
+      await ctx.credentials.set(next, old.value)
+      await ctx.credentials.unset(legacy)
+    }
+  }
+
+  const legacyReady = migrateLegacyRefs().catch(error => {
+    console.warn(`Passwork legacy credential migration failed: ${error?.message ?? error}`)
+  })
+
   /** Effective Passwork base URL: UI override, then the row config. */
   async function apiHost() {
+    await legacyReady
     const override = await ctx.credentials.resolve(HOST_REF)
     const value = String(override?.value ?? defaultHost).replace(/\/+$/, '')
     if (!value) {
       throw new Error(
-        'Адрес Passwork не настроен: откройте Plugins → Installed plugins → Passwork и укажите сервер, '
-        + 'либо задайте host в конфиге плагина.',
+        'Passwork host is not configured. Open Plugins → Installed plugins → Passwork and set the server, '
+        + 'or set host in the plugin config.',
       )
     }
     let url
     try {
       url = new URL(value)
     } catch {
-      throw new Error('Адрес Passwork должен быть корректным URL.')
+      throw new Error('Passwork host must be a valid URL.')
     }
     if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-      throw new Error('Адрес Passwork должен начинаться с http:// или https://.')
+      throw new Error('Passwork host must start with http:// or https://.')
     }
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase())
     if (url.protocol === 'http:' && !loopback) {
-      throw new Error('http:// разрешён только для localhost, 127.0.0.1 или [::1]; для остальных используйте https://.')
+      throw new Error('http:// is allowed only for localhost, 127.0.0.1 or [::1]; use https:// for anything else.')
     }
-    return value
+    if (url.search || url.hash) {
+      throw new Error('Passwork host must not contain query parameters or a fragment (#).')
+    }
+    return url.origin + url.pathname.replace(/\/+$/, '')
   }
 
   /** Load the token pair from the DSH credential store. */
   async function tokens() {
+    await legacyReady
     const access = await ctx.credentials.resolve(ACCESS_REF)
     const refresh = await ctx.credentials.resolve(REFRESH_REF)
     if (!access?.value || !refresh?.value) {
       throw new Error(
-        'Passwork API-токены не настроены: откройте Plugins → Installed plugins → Passwork и сохраните пару.',
+        'Passwork API tokens are not configured. Open Plugins → Installed plugins → Passwork and save the pair.',
       )
     }
     return { access: access.value, refresh: refresh.value }
@@ -171,38 +242,49 @@ export function apply(ctx, config = {}) {
    * A request that failed with an already-replaced access token skips the refresh.
    */
   async function rotate(failedAccess) {
-    if (refreshPromise) {
+    if (!refreshPromise) {
+      refreshPromise = (async () => {
+        const current = await tokens()
+        if (failedAccess && current.access !== failedAccess) return
+        const base = await apiHost()
+        const response = await fetch(new URL(base + '/api/v1/sessions/refresh'), {
+          method: 'POST',
+          signal: AbortSignal.timeout(15_000),
+          headers: {
+            Authorization: `Bearer ${current.access}`,
+            'Content-Type': 'application/json',
+            'X-Response-Format': 'raw',
+          },
+          body: JSON.stringify({ refreshToken: current.refresh }),
+        })
+        const data = await readBody(response)
+        if (!response.ok) throw apiError(data, response.status)
+        if (typeof data?.accessToken !== 'string' || !data.accessToken
+          || typeof data?.refreshToken !== 'string' || !data.refreshToken) {
+          throw new Error('Passwork returned an invalid token pair; the stored pair was not changed.')
+        }
+        // The pair is stored as two refs; the credential seam has no atomic
+        // write for both, so a crash between them can leave a mismatched pair.
+        // Writing refresh first keeps the more valuable long-lived token current.
+        await ctx.credentials.set(REFRESH_REF, data.refreshToken)
+        await ctx.credentials.set(ACCESS_REF, data.accessToken)
+        return data
+      })().finally(() => { refreshPromise = null })
+    }
+    const signal = callContext.getStore()?.signal
+    if (!signal) {
       await refreshPromise
       return
     }
-    const current = await tokens()
-    if (failedAccess && current.access !== failedAccess) return
-    refreshPromise = (async () => {
-      const base = await apiHost()
-      const response = await fetch(new URL(base + '/api/v1/sessions/refresh'), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${current.access}`,
-          'Content-Type': 'application/json',
-          'X-Response-Format': 'raw',
-        },
-        body: JSON.stringify({ refreshToken: current.refresh }),
-      })
-      const data = await readBody(response)
-      if (!response.ok) throw apiError(data, response.status)
-      if (typeof data?.accessToken !== 'string' || !data.accessToken
-        || typeof data?.refreshToken !== 'string' || !data.refreshToken) {
-        throw new Error('Passwork вернул некорректную пару токенов; сохранённая пара не изменена.')
+    await new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error('Aborted'))
+        return
       }
-      await ctx.credentials.set(ACCESS_REF, data.accessToken)
-      await ctx.credentials.set(REFRESH_REF, data.refreshToken)
-      return data
-    })()
-    try {
-      await refreshPromise
-    } finally {
-      refreshPromise = null
-    }
+      const onAbort = () => reject(signal.reason ?? new Error('Aborted'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      refreshPromise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+    })
   }
 
   /** Send one authenticated request; rotate and retry once on an expired access token. */
@@ -227,6 +309,7 @@ export function apply(ctx, config = {}) {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: callContext.getStore()?.signal,
     })
     const data = await readBody(response)
     const expired = response.status === 401
@@ -261,8 +344,8 @@ export function apply(ctx, config = {}) {
   async function ensurePlaintext() {
     if (await probeEncryption()) {
       throw new Error(
-        'На сервере включено клиентское шифрование Passwork (Zero Knowledge). '
-        + 'Плагин v1 поддерживает только серверы с выключенным CSE.',
+        'Passwork client-side encryption (Zero Knowledge) is enabled. '
+        + 'Plugin v1 supports only servers with CSE disabled.',
       )
     }
   }
@@ -275,6 +358,7 @@ export function apply(ctx, config = {}) {
 
   /** Effective default vault name: UI override, then the row config. */
   async function defaultVaultName() {
+    await legacyReady
     const override = await ctx.credentials.resolve(VAULT_REF)
     return override?.value || defaultVault
   }
@@ -284,8 +368,8 @@ export function apply(ctx, config = {}) {
     const items = await vaults()
     if (items.length === 0) {
       throw new Error(
-        'Сервисному аккаунту не выдан доступ ни к одному сейфу. '
-        + 'Попросите администратора выдать сервисному аккаунту доступ к сейфу.',
+        'The service account has no vault access. '
+        + 'Ask an administrator to grant the service account access to a vault.',
       )
     }
     const match = value => items.find(item => item.id === value)
@@ -293,7 +377,7 @@ export function apply(ctx, config = {}) {
     if (name) {
       const found = match(name)
       if (!found) {
-        throw new Error(`Сейф ${JSON.stringify(name)} не найден. Доступные: ${items.map(v => v.name).join(', ')}`)
+        throw new Error(`Vault ${JSON.stringify(name)} not found. Available: ${items.map(v => v.name).join(', ')}`)
       }
       return found
     }
@@ -305,13 +389,13 @@ export function apply(ctx, config = {}) {
     if (items.length === 1) return items[0]
     if (!wanted) {
       throw new Error(
-        `Сейф не указан. Доступные: ${items.map(v => v.name).join(', ')}. `
-        + 'Задайте его в Plugins → Installed plugins → Passwork или через passwork_set_vault.',
+        `No vault selected. Available: ${items.map(v => v.name).join(', ')}. `
+        + 'Set it in Plugins → Installed plugins → Passwork or via passwork_set_vault.',
       )
     }
     throw new Error(
-      `Сейф ${JSON.stringify(wanted)} не найден. Доступные: ${items.map(v => v.name).join(', ')}. `
-      + 'Смените сейф в Plugins → Installed plugins → Passwork или через passwork_set_vault.',
+      `Vault ${JSON.stringify(wanted)} not found. Available: ${items.map(v => v.name).join(', ')}. `
+      + 'Change it in Plugins → Installed plugins → Passwork or via passwork_set_vault.',
     )
   }
 
@@ -341,17 +425,17 @@ export function apply(ctx, config = {}) {
       method: 'POST',
       body: { vaultId, name },
     })
-    return { id: created.id, name }
+    return { id: serverId(created.id, 'folder_id'), name }
   }
 
   /** Summarize one search hit. */
   function summary(item) {
     return {
-      id: item.id,
-      name: item.name,
+      id: item.id ?? null,
+      name: item.name ?? null,
       login: item.login ?? null,
-      url: item.url ?? (Array.isArray(item.urls) ? item.urls[0] : null),
-      vaultId: item.vaultId,
+      url: item.url ?? (Array.isArray(item.urls) && item.urls.length > 0 ? item.urls[0] : null),
+      vaultId: item.vaultId ?? null,
       folderId: item.folderId ?? null,
       tags: item.tags ?? [],
     }
@@ -377,7 +461,7 @@ export function apply(ctx, config = {}) {
       passwordUpdatedAt: item.oldestPasswordUpdatedAt ?? null,
       password: reveal ? password : (password ? MASK : ''),
       passwordRevealed: Boolean(reveal),
-      ...(reveal ? {} : { hint: 'Повторите с reveal=true, чтобы получить пароль и значения дополнительных полей.' }),
+      ...(reveal ? {} : { hint: 'Repeat with reveal=true to read the password and custom-field values.' }),
     }
   }
 
@@ -416,11 +500,18 @@ export function apply(ctx, config = {}) {
       name: definition.name,
       description: definition.description,
       parameters: definition.parameters,
+      timeoutMs: TOOL_TIMEOUT_MS,
       output: {
         schema: {},
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
-      execute: (args) => definition.run(validateArgs(definition.parameters, args)),
+      execute: (args, exec) => callContext.run(
+        { signal: exec?.signal },
+        async () => {
+          const result = await definition.run(validateArgs(definition.parameters, args))
+          return result === undefined ? null : JSON.parse(JSON.stringify(result))
+        },
+      ),
     }))
   }
 
@@ -428,7 +519,7 @@ export function apply(ctx, config = {}) {
 
   tool({
     name: 'passwork_whoami',
-    description: 'Показать аккаунт Passwork, права, сейфы и состояние клиентского шифрования.',
+    description: 'Show the Passwork account, permissions, vaults and client-side encryption status.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     async run() {
       const info = await request('/api/v1/users/info')
@@ -442,10 +533,10 @@ export function apply(ctx, config = {}) {
       }
       return {
         host: await apiHost(),
-        login: info.login,
-        fullName: info.fullName,
-        role: info.userRole?.name ?? null,
-        permissions: info.permissions ?? [],
+        login: info?.login ?? null,
+        fullName: info?.fullName ?? null,
+        role: info?.userRole?.name ?? null,
+        permissions: info?.permissions ?? [],
         clientSideEncryption,
         vault,
         vaults: items.length,
@@ -455,7 +546,7 @@ export function apply(ctx, config = {}) {
 
   tool({
     name: 'passwork_list_vaults',
-    description: 'Список сейфов Passwork, доступных сервисному аккаунту.',
+    description: 'List the vaults visible to the Passwork service account.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     async run() {
       const items = await vaults()
@@ -473,11 +564,11 @@ export function apply(ctx, config = {}) {
 
   tool({
     name: 'passwork_list_folders',
-    description: 'Список папок-сервисов внутри сейфа Passwork.',
+    description: 'List service folders inside a Passwork vault.',
     parameters: {
       type: 'object',
       properties: {
-        vault: stringParameter('Сейф: id или имя; по умолчанию из конфига.'),
+        vault: stringParameter('Vault id or name; defaults to the plugin config.'),
       },
       additionalProperties: false,
     },
@@ -499,20 +590,21 @@ export function apply(ctx, config = {}) {
 
   tool({
     name: 'passwork_create_folder',
-    description: 'Создать папку сервиса. Обычно не нужен: passwork_save_item(service=…) создаёт её сам.',
+    description: 'Create a service folder. Usually unnecessary: passwork_save_item(service=...) creates it.',
     parameters: {
       type: 'object',
       properties: {
-        name: stringParameter('Название папки (сервис).'),
-        vault: stringParameter('Сейф: id или имя.'),
-        parent_folder_id: stringParameter('Id родительской папки, если нужна вложенность.'),
+        name: stringParameter('Folder name (service).'),
+        vault: stringParameter('Vault id or name.'),
+        parent_folder_id: stringParameter('Parent folder id for nesting.'),
       },
       required: ['name'],
       additionalProperties: false,
     },
     async run({ name, vault, parent_folder_id }) {
       const title = String(name).trim()
-      if (!title) throw new Error('Название папки не может быть пустым.')
+      if (!title) throw new Error('Folder name must not be empty.')
+      await ensurePlaintext()
       const parent = parent_folder_id === undefined || parent_folder_id === null || parent_folder_id === ''
         ? null
         : idValue(parent_folder_id, 'parent_folder_id')
@@ -522,28 +614,35 @@ export function apply(ctx, config = {}) {
       const existing = items.find(item => (item.parentFolderId ?? null) === parent
         && (item.name ?? '').trim().toLowerCase() === wanted)
       if (existing) {
-        return { created: false, id: existing.id, name: existing.name, vaultId: target.id }
+        return { created: false, id: serverId(existing.id, 'folder_id'), name: existing.name ?? null, vaultId: target.id }
       }
       const body = { vaultId: target.id, name: title }
       if (parent) body.parentFolderId = parent
       const created = await request('/api/v1/folders', { method: 'POST', body })
-      return { created: true, id: created.id, name: title, vaultId: target.id }
+      const createdId = safeCreatedId(created.id, 'folder_id')
+      return {
+        created: true,
+        id: createdId.id,
+        name: title,
+        vaultId: target.id,
+        ...(createdId.warning ? { warning: createdId.warning } : {}),
+      }
     },
   })
 
   tool({
     name: 'passwork_search',
     description:
-      'Поиск записей Passwork по подстроке, тегам, сейфу или папке-сервису; без параметров — все записи. '
-      + 'Метаданные без паролей; пароль получают через passwork_get_item(reveal=true).',
+      'Search Passwork records by text, tags, vault or service folder; no parameters returns all records. '
+      + 'Returns metadata without secrets; use passwork_get_item(reveal=true) for the password.',
     parameters: {
       type: 'object',
       properties: {
-        query: stringParameter('Поисковая подстрока.'),
-        tags: { type: 'array', items: { type: 'string' }, description: 'Теги, все должны совпасть.' },
-        vault: stringParameter('Сейф: id или имя.'),
-        folder: stringParameter('Имя папки-сервиса.'),
-        limit: { type: 'integer', description: 'Сколько записей вернуть (по умолчанию 25).' },
+        query: stringParameter('Search text.'),
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags; all must match.' },
+        vault: stringParameter('Vault id or name.'),
+        folder: stringParameter('Service folder name.'),
+        limit: { type: 'integer', description: 'Maximum records to return (default 25).' },
       },
       additionalProperties: false,
     },
@@ -555,7 +654,7 @@ export function apply(ctx, config = {}) {
         const found = await findFolder(target.id, folder)
         if (!found) {
           const names = (await folders(target.id)).map(item => item.name).join(', ')
-          throw new Error(`Папка ${JSON.stringify(folder)} не найдена. Папки: ${names || '—'}`)
+          throw new Error(`Folder ${JSON.stringify(folder)} not found. Folders: ${names || '-'}`)
         }
         folderIds = [found.id]
       }
@@ -570,14 +669,14 @@ export function apply(ctx, config = {}) {
   tool({
     name: 'passwork_get_item',
     description:
-      'Получить запись Passwork по id или поисковой строке. Пароль возвращается только при reveal=true.',
+      'Get a Passwork record by id or search text. The password and custom-field values are returned only with reveal=true.',
     parameters: {
       type: 'object',
       properties: {
-        item_id: stringParameter('Id записи.'),
-        query: stringParameter('Поисковая строка, если id неизвестен.'),
-        vault: stringParameter('Сейф для поиска: id или имя.'),
-        reveal: { type: 'boolean', description: 'Раскрыть пароль (по умолчанию false).' },
+        item_id: stringParameter('Record id.'),
+        query: stringParameter('Search text when the id is unknown.'),
+        vault: stringParameter('Vault id or name to search in.'),
+        reveal: { type: 'boolean', description: 'Reveal the password and custom-field values (default false).' },
       },
       additionalProperties: false,
     },
@@ -587,42 +686,42 @@ export function apply(ctx, config = {}) {
         const id = encodeURIComponent(idValue(item_id, 'item_id'))
         return detail(await request(`/api/v1/items/${id}`), Boolean(reveal))
       }
-      if (!query) throw new Error('Укажите item_id или query.')
+      if (!query) throw new Error('Provide item_id or query.')
       const vaultIds = await scopeVaultIds(vault)
       const matches = await findItems({ query, vaultIds })
-      if (matches.length === 0) throw new Error(`Записи по запросу ${JSON.stringify(query)} не найдены.`)
+      if (matches.length === 0) throw new Error(`No records found for query ${JSON.stringify(query)}.`)
       if (matches.length > 1) {
         return {
           count: matches.length,
-          hint: 'Уточните запрос или передайте item_id.',
+          hint: 'Refine the query or pass item_id.',
           items: matches.slice(0, 20).map(summary),
         }
       }
-      return detail(await request(`/api/v1/items/${encodeURIComponent(matches[0].id)}`), Boolean(reveal))
+      return detail(await request(`/api/v1/items/${encodeURIComponent(serverId(matches[0].id, 'item_id'))}`), Boolean(reveal))
     },
   })
 
   tool({
     name: 'passwork_save_item',
     description:
-      'Создать новую запись Passwork или обновить существующую (item_id). service="<Сервис>" кладёт '
-      + 'запись в папку сервиса (создаётся сама). Пароль, логин, URL, описание, теги и доп. поля '
-      + 'передаются как есть; сейф указывается id или именем (vault).',
+      'Create a Passwork record or update an existing one (item_id). service="<Service>" files it into '
+      + 'the service folder (created automatically). Password, login, URL, description, tags and custom '
+      + 'fields are passed as-is; the vault is given by id or name (vault).',
     parameters: {
       type: 'object',
       properties: {
-        name: stringParameter('Название записи.'),
-        vault: stringParameter('Сейф: id или имя.'),
-        item_id: stringParameter('Id существующей записи для обновления.'),
-        service: stringParameter('Сервис: имя папки и место хранения.'),
-        login: stringParameter('Логин.'),
-        password: stringParameter('Пароль или токен.'),
-        url: stringParameter('URL сервиса.'),
-        description: stringParameter('Описание: как использовать.'),
-        tags: { type: 'array', items: { type: 'string' }, description: 'Теги.' },
+        name: stringParameter('Record name.'),
+        vault: stringParameter('Vault id or name.'),
+        item_id: stringParameter('Existing record id to update.'),
+        service: stringParameter('Service name: folder and storage location.'),
+        login: stringParameter('Login.'),
+        password: stringParameter('Password or token.'),
+        url: stringParameter('Service URL.'),
+        description: stringParameter('Description and usage notes.'),
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags.' },
         customs: {
           type: 'array',
-          description: 'Дополнительные поля.',
+          description: 'Additional fields.',
           items: {
             type: 'object',
             properties: {
@@ -634,7 +733,7 @@ export function apply(ctx, config = {}) {
             additionalProperties: false,
           },
         },
-        folder_id: stringParameter('Id папки, если известен точно.'),
+        folder_id: stringParameter('Folder id when known.'),
       },
       required: ['name'],
       additionalProperties: false,
@@ -699,35 +798,38 @@ export function apply(ctx, config = {}) {
       if (folder) body.folderId = folder.id
       if (password !== undefined) body.passwordEncrypted = encodeField(password)
       const created = await request('/api/v1/items', { method: 'POST', body })
+      const createdId = safeCreatedId(created.id, 'item_id')
       return {
         action: 'created',
-        id: created.id,
+        id: createdId.id,
         name,
         vaultId: target.id,
         vaultName: target.name,
         folderId: folder?.id ?? null,
         folderName: folder?.name ?? null,
+        ...(createdId.warning ? { warning: createdId.warning } : {}),
       }
     },
   })
 
   tool({
     name: 'passwork_delete_item',
-    description: 'Удалить запись Passwork (в корзину). Требует confirm=true.',
+    description: 'Delete a Passwork record (move to bin). Requires confirm=true.',
     parameters: {
       type: 'object',
       properties: {
-        item_id: stringParameter('Id записи.'),
-        confirm: { type: 'boolean', description: 'Подтверждение удаления.' },
+        item_id: stringParameter('Record id.'),
+        confirm: { type: 'boolean', description: 'Confirm deletion.' },
       },
       required: ['item_id'],
       additionalProperties: false,
     },
     async run({ item_id, confirm }) {
       if (!confirm) {
-        throw new Error('Удаление не подтверждено. Повторите с confirm=true, если это осознанное действие.')
+        throw new Error('Deletion is not confirmed. Repeat with confirm=true if this is intentional.')
       }
       const id = idValue(item_id, 'item_id')
+      await ensurePlaintext()
       const data = await request(`/api/v1/items/${encodeURIComponent(id)}`, { method: 'DELETE' })
       return { action: 'moved-to-bin', itemId: id, binItemId: data?.binItemId ?? null }
     },
@@ -736,12 +838,12 @@ export function apply(ctx, config = {}) {
   tool({
     name: 'passwork_set_vault',
     description:
-      'Задать сейф по умолчанию для сохранения записей. Принимает id или имя. '
-      + 'Пустое имя очищает переопределение и возвращает сейф из конфига.',
+      'Set the default vault for new records. Accepts an id or name. '
+      + 'An empty name clears the override and returns the config/default vault.',
     parameters: {
       type: 'object',
       properties: {
-        vault: stringParameter('Id или имя сейфа; пусто — вернуть сейф из конфига.'),
+        vault: stringParameter('Vault id or name; empty restores the config/default vault.'),
       },
       required: ['vault'],
       additionalProperties: false,
@@ -750,13 +852,19 @@ export function apply(ctx, config = {}) {
       const name = String(vault ?? '').trim()
       if (!name) {
         await ctx.credentials.unset(VAULT_REF)
-        return { cleared: true, vault: await defaultVaultName() }
+        let vault = ''
+        try {
+          vault = (await resolveVault()).name
+        } catch {
+          vault = ''
+        }
+        return { cleared: true, vault }
       }
       const items = await vaults()
       const found = items.find(item => item.id === name)
         ?? items.find(item => (item.name ?? '').trim().toLowerCase() === name.toLowerCase())
       if (!found) {
-        throw new Error(`Сейф ${JSON.stringify(name)} не найден. Доступные: ${items.map(v => v.name).join(', ')}.`)
+        throw new Error(`Vault ${JSON.stringify(name)} not found. Available: ${items.map(v => v.name).join(', ')}.`)
       }
       await ctx.credentials.set(VAULT_REF, found.name)
       return { vault: found.name, id: found.id }

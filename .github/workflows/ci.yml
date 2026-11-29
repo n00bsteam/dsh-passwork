@@ -1,0 +1,23 @@
+name: ci
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --check packages/dsh-passwork/index.js
+      - run: node --check packages/dsh-passwork/client.js
+      - run: node scripts/check-identity.mjs
+      - run: npm pack --dry-run
+        working-directory: packages/dsh-passwork

@@ -7,10 +7,11 @@ keeps them out of the chat history.
 ## Features
 
 - Native tools `passwork_*`, no MCP bridge and no external runtime.
+- Tool calls honor DSH cancellation and time out after 45 seconds.
 - Token pair lives in the DSH credential store, rotated automatically.
 - Server URL, tokens and default vault are configured in **Plugins → Installed plugins → Passwork**.
 - Records are filed under a per-service folder (`Grafana/`, `Stripe/`, `Hindsight/`).
-- Passwords are masked by default; `reveal=true` is an explicit action.
+- Passwords and custom-field values are masked by default; `reveal=true` is an explicit action.
 - A system-prompt section tells every session to store new credentials here.
 
 ## Requirements
@@ -38,8 +39,12 @@ Enable the bundle. The plugin appears as **Passwork** in **Plugins**.
 3. Fill in:
    - **Server** — base URL, e.g. `https://passwords.example.com`;
    - **Access token** and **Refresh token** — the pair from step 1;
-   - **Vault** — the default vault for new records (optional when the account sees one vault).
+   - **Vault** — the default vault for new records. It can stay empty when the account sees exactly one vault; with several vaults the name is required (the agent can list them with `passwork_list_vaults`).
 4. Save. Status lines show whether the server, tokens and vault are configured.
+
+Vault resolution order: an explicit `vault` argument, the value saved in the bundle
+page, the plugin config, then the only vault visible to the service account. With
+several vaults and no selection, a save fails with the list of available vaults.
 
 ## Tools
 
@@ -81,24 +86,33 @@ Recommended tags: `env:prod|dev`, `kind:api|ui|db|ssh`, plus infrastructure tags
 
 ## Storage and security
 
-- Tokens live in the DSH credential store under `PASSWORK_ACCESS_TOKEN` and
-  `PASSWORK_REFRESH_TOKEN`; they never enter plugin config.
+- Tokens live in the DSH credential store under `DSH_PASSWORK_ACCESS_TOKEN` and
+  `DSH_PASSWORK_REFRESH_TOKEN`; they never enter plugin config.
 - The pair is stored as two credential refs rather than one atomic record: the
   browser credentials API can write refs only. Rotation is serialized inside one
   Host process; two Hosts sharing a profile are not coordinated.
-- The server URL and default vault are stored as non-secret `PASSWORK_HOST` and
-  `PASSWORK_VAULT` refs and can be edited from the bundle page.
+- Refs use the `DSH_PASSWORK_*` prefix. Version 1.0.0 wrote `PASSWORK_*` refs; the
+  plugin migrates stored values on each activation (idempotent). Ambient environment values are
+  never promoted by that migration; the credential store's own values win.
+- The server URL and default vault are stored as non-secret `DSH_PASSWORK_HOST` and
+  `DSH_PASSWORK_VAULT` refs and can be edited from the bundle page.
 - The server URL must be `https://`; `http://` is accepted only for `localhost`,
   `127.0.0.1`, and `[::1]`.
 - On update, omitted fields are preserved (verified against Passwork 7.x); passing
   `customs` replaces the record's whole custom-field set.
-- The access token is refreshed automatically; the rotated pair replaces both refs.
+- The access token is refreshed automatically through `POST /api/v1/sessions/refresh`;
+  the server invalidates the old pair, and both refs are replaced.
+- The two refs are written separately. If the Host stops between the writes, the
+  stored pair can be mismatched; re-issue a pair in Passwork and save it again.
 - Passwords and custom-field values stay masked unless `reveal=true` is requested.
 - Use a dedicated service account with access only to the vaults the agent needs.
 
 ## Limitations
 
-- Client-side encryption (Zero Knowledge) is not supported in v1.
+- Client-side encryption (Zero Knowledge) is not supported in v1. The plugin
+  detects it, reports `clientSideEncryption: true` from `passwork_whoami`, and
+  refuses record reads, record writes and folder creation before touching data;
+  metadata-only tools still work.
 - No attachments, shortcuts, or public links.
 - Only vaults granted to the service account are visible.
 - The card cannot display the currently stored server/vault value (the credential store
@@ -142,8 +156,8 @@ Plugins → Add plugin → @n00bsteam/dsh-passwork
 `passwork_save_item`, `passwork_delete_item`, `passwork_set_vault`.
 
 Записи раскладываются по папкам сервисов: `passwork_save_item(service="Grafana", …)`
-создаёт папку `Grafana` в корне сейфа. Пароли по умолчанию маскируются, раскрываются
-только при `reveal=true`.
+создаёт папку `Grafana` в корне сейфа. Пароли и значения дополнительных полей по умолчанию маскируются,
+раскрываются только при `reveal=true`.
 
 ## Ограничения
 

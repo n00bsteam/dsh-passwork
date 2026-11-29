@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
       bothRequired: 'Enter both tokens, or use Clear.',
       vaultLabel: 'Vault',
       vaultPlaceholder: 'Vault name for new records',
-      vaultHint: 'Records are saved into this vault. Leave the field empty to use the vault from the plugin config.',
+      vaultHint: 'Records are saved into this vault. Leave it empty to use the plugin config vault, or the only vault the service account can access. With several vaults the name is required.',
       vaultDefault: 'Vault: from plugin config',
       vaultSet: 'Vault: set in UI',
       vaultSave: 'Save vault',
@@ -33,7 +33,7 @@ window.__ModuleLoader__.load({
       vaultClear: 'Reset',
       hostLabel: 'Server',
       hostPlaceholder: 'https://passwords.example.com',
-      hostHint: 'Base URL of your Passwork instance. The agent verifies it on the next call; leave empty to use the plugin config.',
+      hostHint: 'Base URL of your Passwork instance, used on the next call; leave empty to use the plugin config.',
       hostDefault: 'Server: from plugin config',
       hostSet: 'Server: set in UI',
       hostSave: 'Save server',
@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
       bothRequired: 'Введите оба токена или нажмите «Очистить».',
       vaultLabel: 'Сейф',
       vaultPlaceholder: 'Имя сейфа для новых записей',
-      vaultHint: 'Записи сохраняются в этот сейф. Пустое поле — сейф из конфига плагина.',
+      vaultHint: 'Записи сохраняются в этот сейф. Пусто — сейф из конфига или единственный доступный сервисному аккаунту. Если сейфов несколько, имя обязательно.',
       vaultDefault: 'Сейф: из конфига плагина',
       vaultSet: 'Сейф: задан в UI',
       vaultSave: 'Сохранить сейф',
@@ -72,7 +72,7 @@ window.__ModuleLoader__.load({
       vaultClear: 'Сбросить',
       hostLabel: 'Сервер',
       hostPlaceholder: 'https://passwords.example.com',
-      hostHint: 'Базовый URL вашего Passwork. Агент проверит его при следующем вызове; пусто — значение из конфига.',
+      hostHint: 'Базовый URL вашего Passwork, используется при следующем вызове; пусто — значение из конфига.',
       hostDefault: 'Сервер: из конфига плагина',
       hostSet: 'Сервер: задан в UI',
       hostSave: 'Сохранить сервер',
@@ -82,10 +82,15 @@ window.__ModuleLoader__.load({
       hostInvalid: 'Укажите https:// URL (http:// разрешён только для localhost).',
     }
 
-    const ACCESS_REF = 'PASSWORK_ACCESS_TOKEN'
-    const REFRESH_REF = 'PASSWORK_REFRESH_TOKEN'
-    const HOST_REF = 'PASSWORK_HOST'
-    const VAULT_REF = 'PASSWORK_VAULT'
+    const ACCESS_REF = 'DSH_PASSWORK_ACCESS_TOKEN'
+    const REFRESH_REF = 'DSH_PASSWORK_REFRESH_TOKEN'
+    const HOST_REF = 'DSH_PASSWORK_HOST'
+    const VAULT_REF = 'DSH_PASSWORK_VAULT'
+    // Refs written by 1.0.0; read-only compatibility while the Host migrates.
+    const LEGACY_ACCESS_REF = 'PASSWORK_ACCESS_TOKEN'
+    const LEGACY_REFRESH_REF = 'PASSWORK_REFRESH_TOKEN'
+    const LEGACY_HOST_REF = 'PASSWORK_HOST'
+    const LEGACY_VAULT_REF = 'PASSWORK_VAULT'
 
     const styles = {
       root: { display: 'flex', flexDirection: 'column', gap: '12px', padding: '4px 0 8px' },
@@ -142,16 +147,16 @@ window.__ModuleLoader__.load({
       const reload = React.useCallback(async () => {
         try {
           const info = await props.passworkStatus()
-          const accessInfo = info?.[ACCESS_REF] ?? {}
-          const refreshInfo = info?.[REFRESH_REF] ?? {}
-          const vaultInfo = info?.[VAULT_REF] ?? {}
-          const hostInfo = info?.[HOST_REF] ?? {}
+          const configured = (next, legacy) => Boolean(
+            info?.[next]?.configured
+            || (info?.[legacy]?.configured && info?.[legacy]?.source !== 'env'),
+          )
           setStatus({
             loading: false,
-            access: Boolean(accessInfo.configured),
-            refresh: Boolean(refreshInfo.configured),
-            vault: Boolean(vaultInfo.configured),
-            host: Boolean(hostInfo.configured),
+            access: configured(ACCESS_REF, LEGACY_ACCESS_REF),
+            refresh: configured(REFRESH_REF, LEGACY_REFRESH_REF),
+            vault: configured(VAULT_REF, LEGACY_VAULT_REF),
+            host: configured(HOST_REF, LEGACY_HOST_REF),
           })
         } catch (error) {
           setStatus({ loading: false, access: false, refresh: false, vault: false, host: false })
@@ -393,7 +398,10 @@ window.__ModuleLoader__.load({
       const t = ctx.locale.bind(NS)
       ctx.effect(() => ctx.locale.register(NS, { en, ru }), 'passwork: dictionaries')
       const face = {
-        passworkStatus: () => ctx.remote.credentials.describe([ACCESS_REF, REFRESH_REF, VAULT_REF, HOST_REF]),
+        passworkStatus: () => ctx.remote.credentials.describe([
+          ACCESS_REF, REFRESH_REF, VAULT_REF, HOST_REF,
+          LEGACY_ACCESS_REF, LEGACY_REFRESH_REF, LEGACY_VAULT_REF, LEGACY_HOST_REF,
+        ]),
         passworkSave: async (access, refresh) => {
           await ctx.remote.credentials.set(ACCESS_REF, access)
           await ctx.remote.credentials.set(REFRESH_REF, refresh)
@@ -401,18 +409,22 @@ window.__ModuleLoader__.load({
         passworkClear: async () => {
           await ctx.remote.credentials.unset(ACCESS_REF)
           await ctx.remote.credentials.unset(REFRESH_REF)
+          await ctx.remote.credentials.unset(LEGACY_ACCESS_REF)
+          await ctx.remote.credentials.unset(LEGACY_REFRESH_REF)
         },
         passworkSaveHost: async (host) => {
           await ctx.remote.credentials.set(HOST_REF, host)
         },
         passworkClearHost: async () => {
           await ctx.remote.credentials.unset(HOST_REF)
+          await ctx.remote.credentials.unset(LEGACY_HOST_REF)
         },
         passworkSaveVault: async (vault) => {
           await ctx.remote.credentials.set(VAULT_REF, vault)
         },
         passworkClearVault: async () => {
           await ctx.remote.credentials.unset(VAULT_REF)
+          await ctx.remote.credentials.unset(LEGACY_VAULT_REF)
         },
       }
       ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
@@ -423,6 +435,6 @@ window.__ModuleLoader__.load({
       }, PassworkCard)), 'passwork: bundle settings page')
     }
 
-    return { apply, NS, inject: ['slots', 'locale', 'remote.credentials'] }
+    return { apply, NS, inject: ['slots', 'locale', 'remote', 'remote.credentials'] }
   },
 })
