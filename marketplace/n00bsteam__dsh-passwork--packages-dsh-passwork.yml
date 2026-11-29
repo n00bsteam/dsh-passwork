@@ -1,0 +1,7 @@
+url: https://github.com/n00bsteam/dsh-passwork/tree/main/packages/dsh-passwork
+name: n00bsteam/dsh-passwork#dsh-passwork
+category: security
+description:
+  en: Connects the agent to a self-hosted Passwork server with client-side encryption turned off, offering native passwork_* tools, per-service folders, and server, token and vault settings in the bundle page.
+  zh: 将智能体连接到关闭客户端加密的自托管 Passwork 服务器，提供原生 passwork_* 工具、按服务分文件夹，并在插件页配置服务器、令牌和保险库。
+tarball: https://github.com/n00bsteam/dsh-passwork/releases/latest/download/dsh-passwork.tgz

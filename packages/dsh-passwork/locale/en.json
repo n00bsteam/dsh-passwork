@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Passwork",
+    "description": "Passwork password manager: native tools for the agent, per-service folders, and token settings in the UI.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Passwork",
+    "description": "Менеджер паролей Passwork: нативные инструменты для агента, папки по сервисам и настройка токенов в UI.",
+    "detail": "docs/DETAIL.ru.md"
+  }
+}
